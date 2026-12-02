@@ -95,7 +95,9 @@ apptainer exec --cleanenv -B "$HOME,{outdir}:{outdir}" $sif \
     bcftools view -m2 -M2 -v snps -Ou {vcf} \
     | bcftools annotate -x INFO/F_MISSING -Ou \
     | bcftools +fill-tags -Ou -- -t F_MISSING \
-    | bcftools view -i "F_MISSING<=0.10" -Ov -o {job}.vcf
+    | bcftools view -i "F_MISSING<=0.10" -Ou \
+    | bcftools annotate --no-version -x INFO,^FORMAT/GT -Ov \
+    | grep -v "^##bcftools_" > {job}.vcf
 '
 
 # tabix -p vcf {job}.vcf
@@ -121,7 +123,6 @@ echo SBATCHING
 cd $(dirname $jobfile) && sbatch $jobfile
 
 date
-
 '''
     shfile = f'{shdir}/{job}.sh'
     with open(shfile, 'w') as o:
