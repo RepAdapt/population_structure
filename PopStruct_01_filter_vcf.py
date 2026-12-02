@@ -1,8 +1,8 @@
 """Filter the VCF.
 
-This will filter the VCF in the following order (not concurrently): 
-    1) remove individuals with >10% missing data across SNPs, then
-    2) remove SNPs with >10% missing data across individuals
+This will:
+    1) save the proportion of missing data for each individual across sites (basename_sample_missingness.txt), then
+    2) keep only biallelic SNPs and remove SNPs with >10% missing data across individuals
 
 Usage
 -----
@@ -14,7 +14,7 @@ In the following command, "/scratch:/scratch" is an upper directory relative to 
     jobfile=$(
         apptainer exec --cleanenv --env PYTHONPATH=/pythonimports -B "$HOME,/scratch:/scratch" $sif \
             conda run -n pop_struct \
-            python $HOME/pop_struct/PopStruct_01_bcftools_filter.py vcf outdir is_discrete
+            python $HOME/pop_struct/PopStruct_01_filter_vcf.py vcf outdir is_discrete
     )
     
     cd $(dirname $jobfile) && sbatch $jobfile
@@ -78,13 +78,13 @@ echo COMPUTE_IND_MISSINGNESS
 apptainer exec --cleanenv -B "$HOME,{outdir}:{outdir}" $sif \
     conda run -n bcftools \
     bcftools stats -s - {vcf} \
-    | awk '/^PSC/ {{nMissing=$14; total=$4+$5+$6+$14; miss=(total? nMissing/total : 0); if (miss<=0.10) print $3}}' \
-    > keep.samples
+    | awk 'BEGIN {{print "sample\tmissing"}} /^PSC/ {{nMissing=$14; total=$4+$5+$6+$14; miss=(total? nMissing/total : 0); print $3"\t"miss}}' \
+    > {basename}_sample_missingness.txt
 
 date
 
 
-echo FILTER_INDS
+echo FILTER_SNPS
 
 # keep only SNPs with a min and max number of alleles = 2
 apptainer exec --cleanenv -B "$HOME,{outdir}:{outdir}" $sif \
@@ -92,7 +92,7 @@ apptainer exec --cleanenv -B "$HOME,{outdir}:{outdir}" $sif \
     source /opt/conda/etc/profile.d/conda.sh
     conda activate bcftools
     
-    bcftools view -S keep.samples -m2 -M2 -v snps -Ou {vcf} \
+    bcftools view -m2 -M2 -v snps -Ou {vcf} \
     | bcftools annotate -x INFO/F_MISSING -Ou \
     | bcftools +fill-tags -Ou -- -t F_MISSING \
     | bcftools view -i "F_MISSING<=0.10" -Ov -o {job}.vcf

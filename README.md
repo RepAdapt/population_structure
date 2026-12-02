@@ -5,19 +5,20 @@ For any questions - contact Brandon Lind - lind.brandon.m@gmail.com
 
 After starting the pipeline (see Usage), the following will be executed (submitted to slurm)
 1. VCF filtering using bcftools (via a bash script created by PopStruct_01_filter_vcf.py)
-    1. Samples are removed with > 10% missing data (threshold hard-coded)
+    1. The proportion of missing data for each sample is saved (suffix: sample_missingness.txt)
     1. Then, loci are removed with > 10% missing data (threshold hard-coded)
 1. Population structure is estimated (across several scripts, via a bash script created by PopStruct_02_impute_filter_thin.py)
     1. PLINK creates bim, bed, and fam files for locus and sample labelling within internal scripts that follow
     1. LEA_smnf_impute.R
-        1. R^2 threshold (default = 0.2), SNP window size (default = 100 / thr.r2 = 500 if thr.r2 = 0.2), and MAF threshold (default = 0.01) can be edited in the LEA_config.R file
+        1. R^2 threshold (default = 0.2), SNP window size (default = 100 / thr.r2 = 500 if thr.r2 = 0.2), MAF threshold (default = 0.01), and minor allele count (MAC) threshold (default = 5) can be edited in the LEA_config.R file
         1. Dynamically choose K (explore K = 1-12) based on minimum cross-entropy via LEA::snmf using the filtered vcf in Step 1
             1. a K vs. CE plot is generated/saved for post hoc evaluation (suffix: ce_vs_k.pdf)
             1. an ancestry plot with the chosen K is generated/saved (suffix: ancestry_unimputed.pdf)
         1. Impute missing data using LEA::impute using best K from previous step
             1. the LEA::impute function saves output in .lfmm format (suffix: imputed.lfmm)
-        1. Loci with MAF < 0.01 are removed
+        1. Loci with MAF < 0.01 or MAC < 5 are removed
             1. A genotypes .txt file with samples for rownames and loci for column names is saved (suffix: imputed_maf-filtered.txt)
+            1. A file with the chromosome, position, and ID of these loci is saved (suffix: imputed_maf-filtered_snp_info.txt)
         1. bigsnpr::snp_autoSVD is used to LD prune loci (including long-range LD)
             1. PCA coordinates are estimated and saved with rownames for samples and column names for PC (suffix: imputed_maf-filtered_thinned_pcs.txt)
             1. A genotypes .txt file with rownames for samples and column names is saved (suffix: imputed_maf-filtered_thinned.txt)
@@ -27,9 +28,10 @@ After starting the pipeline (see Usage), the following will be executed (submitt
             1. Ancestry proportions are estimated/saved using the output from LD pruned loci and K chosen in previous step
                 1. Proportions saved (suffix: imputed_maf-filtered_thinned_ancestry_proportions.txt)
                 1. A corresponding ancestry plot is generated (suffix: imputed_maf-filtered_thinned_ancestry.pdf)
-    1. lostruct.R - using imputed + maf-filtered loci
-        1. performs local PCA following directions on lostruct's [README](https://github.com/petrelharp/local_pca)
-    1. hierfstat.R - using imputed + maf-filtered loci (if populations are designated as discrete)
+    1. lostruct.R - using imputed + maf/mac-filtered loci
+        1. performs local PCA following directions on lostruct's [README](https://github.com/petrelharp/local_pca) in windows of 1000 SNPs within each chromosome
+        1. MDS coordinates of windows are saved with chromosome and window start/end positions (suffix: imputed_maf-filtered_mds_points.txt)
+    1. hierfstat.R - using imputed + maf/mac-filtered loci (if populations are designated as discrete)
         1. estimates/saves overall stats (suffix: hierfstat_overall_stats.txt)
         2. estimates/saves WC pairwise FST (suffix: hierfstat_pw_fst.txt)
         3. estimates/saves Ho He and Fis (suffix: hierfstat_mean_Ho_Hs_Fis.txt)
@@ -58,15 +60,15 @@ After starting the pipeline (see Usage), the following will be executed (submitt
 
     The pipeline will:
 
-       1) filter outsamples and loci that have ≥ 10% missing data (see docstring at top of PopStruct_01_filter_vcf.py)
+       1) filter out loci that have > 10% missing data and save missing data for each sample (see docstring at top of PopStruct_01_filter_vcf.py)
 
-       2) Impute, filter for MAF, and thin input VCF (see docstring at the top of PopStruct_02_impute_filter_thin.py)
+       2) Impute, filter for MAF and MAC, and thin input VCF (see docstring at the top of PopStruct_02_impute_filter_thin.py)
 
            - this calls on LEA_smnf_impute.R, hierfstat.R, lostruct.R
 
                 - for more information and usage, see the docstrings of these files
 
-                - to alter variables used for thinning, edit LEA_config.
+                - to alter variables used for filtering and thinning, edit LEA_config.R
 
      Note that even if not run on a slurm system, the script will still create the commands needed to run in the OUTDIR/shfiles directory.
 

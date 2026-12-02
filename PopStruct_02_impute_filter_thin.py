@@ -1,6 +1,6 @@
-"""Impute, filter for MAF, and thin input VCF.
+"""Impute, filter for MAF and MAC, and thin input VCF.
 
-Input VCF assumed to be filtered for missing individuals and missing data.
+Input VCF assumed to be filtered for missing data.
 
 Usage
 -----
@@ -48,11 +48,18 @@ def main(vcf, outdir, is_discrete, threads=32):
 
     hierfstat_text = ''
     if is_discrete != 'not_discrete':
+        # bind the directory with the samp_to_pop file if it is not within $HOME or outdir
+        binds = f'$HOME,{outdir}:{outdir}'
+        samp_to_pop_dir = op.dirname(op.abspath(is_discrete))
+        if not any([op.commonpath([d, samp_to_pop_dir]) == d for d in [os.environ['HOME'], outdir]]):
+            binds += f',{samp_to_pop_dir}'
+
         hierfstat_text += f'''echo HIERFSTAT
 #conda activate hierfstat
 #Rscript $HOME/pop_struct/hierfstat.R {basename}_imputed_maf-filtered.txt {is_discrete}
 cd {outdir}
-apptainer exec -B "$HOME,{outdir}:{outdir}" $sif \
+apptainer exec --cleanenv -B "{binds}" $sif \
+    env R_LIBS_USER="" R_LIBS="" \
     conda run -n hierfstat \
     Rscript $HOME/pop_struct/hierfstat.R {basename}_imputed_maf-filtered.txt {is_discrete}
 

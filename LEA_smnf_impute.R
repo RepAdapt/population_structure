@@ -12,7 +12,6 @@
 # vcf : Path
 #     path to unzipped filtered vcf (basename.vcf) - the basename will be used to prefix output files
 #     vcf is assumed to be filtered according to PopStruct_01_filter_vcf.py
-#         - remove individuals with > 10% missing data across SNPs, then
 #         - remove SNPs with > 10% missing data across individuals
 # output_path : Path
 #     Where to save output
@@ -33,7 +32,8 @@
 #    `plink --vcf basename.vcf --make-bed --out basename --keep-allele-order --allow-extra-chr`
 #    in this pipeline, the plink command this is run upstream (see PopStruct_02_impute_filter_thin.py)
 # LEA_config.R
-#    this file contains adjustable variables for input to snp_autoSVD (thr_r2, size, min_maf)
+#    this file contains adjustable variables for input to snp_autoSVD (thr_r2, size, min_maf, min_mac)
+#    min_maf and min_mac are also used to filter imputed loci before snp_autoSVD
 #
 # After running
 # -------------
@@ -44,7 +44,7 @@
 # 1. GET INPUT ARGUMENTS, METADATA, AND FUNCTIONS
 # 2. CONVERT VCF TO GENO FILE, THEN TO LFMM
 # 3. RUN SNMF - PLOT ANCESTRY PROPORTIONS
-# 4. IMPUTE, FILTER MAF (FULL SNP DATASET)
+# 4. IMPUTE, FILTER MAF AND MAC (FULL SNP DATASET)
 # 5. BIGSNPR
 # 6. ESTIMATE PCs FOR THINNED SNP DATA
 # 7. ISOLATE THINNED SNP SET - PLOT AND SAVE ANCESTRY PROPORTIONS
@@ -202,7 +202,7 @@ make_ancestry_plot(
 )
 
 
-# 4. IMPUTE, FILTER MAF (FULL SNP DATASET)
+# 4. IMPUTE, FILTER MAF AND MAC (FULL SNP DATASET)
 cat(sprintf('\nINFO [%s] imputing snps\n', Sys.time()))
 x <- impute(  # returns NULL
     object = proj_and_best_k_results$proj,
@@ -219,7 +219,7 @@ file.rename(
     imputed_file
 )
 
-## filter for MAF and save
+## filter for MAF and MAC and save
 X <- read.lfmm(imputed_file)
 row.names(X) <- fam[, 'V1']    # add sample names to rows of X
 colnames(X) <- bim[, 'V2']     # add locus names to cols of X
@@ -227,12 +227,22 @@ stopifnot(sum(is.na(X)) == 0)  # check nothing is NA
 stopifnot(all(X %in% 0:2))     # check good genotypes
 
 af <- colMeans(X, na.rm = TRUE) / 2
-keep_loci <- af >= min_maf & af <= (1 - min_maf)  # min_maf sourced from LEA_config.R
+ac <- colSums(X)  # count of the allele coded as 1 in .lfmm
+mac <- pmin(ac, 2 * nrow(X) - ac)  # minor allele count - imputation fills missing calls only, so this is >= the observed MAC
+keep_loci <- af >= min_maf & af <= (1 - min_maf) & mac >= min_mac  # min_maf and min_mac sourced from LEA_config.R
+cat(sprintf('\nINFO [%s] kept %s of %s loci with MAF >= %s and MAC >= %s\n', Sys.time(), sum(keep_loci), length(keep_loci), min_maf, min_mac))
 X_filtered <- X[, keep_loci]
 rm(X)  # avoid accidental re-use
 filtered_file <- sprintf("%s_imputed_maf-filtered.txt", name)
 write.table(X_filtered, filtered_file, sep='\t', row.names=TRUE, col.names=TRUE)
 cat(sprintf('\nINFO [%s] wrote full snp data file to: %s\n', Sys.time(), filtered_file))
+
+## save chromosome and position of filtered loci (same order as columns of filtered_file) - used by lostruct.R
+filtered_bim <- bim[keep_loci, ]  # same row order as columns of X_filtered
+snp_info <- data.frame(CHROM=filtered_bim[[1]], POS=filtered_bim[[4]], ID=filtered_bim[[2]])
+snp_info_file <- sprintf("%s_imputed_maf-filtered_snp_info.txt", name)
+write.table(snp_info, snp_info_file, sep='\t', row.names=FALSE, col.names=TRUE, quote=FALSE)
+cat(sprintf('\nINFO [%s] wrote chromosome and position of filtered loci to: %s\n', Sys.time(), snp_info_file))
 
 
 # 5. BIGSNPR
@@ -249,14 +259,14 @@ G[] <- X_filtered
 
 ## run snp_autoSVD on imputed data
 cat(sprintf('\nINFO [%s] running snp_autoSVD on full snp data\n', Sys.time()))
-filtered_bim = bim[bim[[2]] %in% names(keep_loci)[keep_loci], ]
 big_svd <- snp_autoSVD(
     G,
     infos.chr=filtered_bim[[1]],
     infos.pos=filtered_bim[[4]],
     thr.r2=thr_r2,        # sourced from LEA_config.R
     size=size,            # sourced from LEA_config.R
-    min.maf=min_maf,      # sourced from LEA_config.R - should be redundant because of upstream filtering
+    min.maf=min_maf,      # sourced from LEA_config.R - redundant with MAF/MAC filtering of imputed loci
+    min.mac=min_mac,      # sourced from LEA_config.R - redundant with MAF/MAC filtering of imputed loci (default here is 10)
     #roll.size=10,  # sourced from LEA_config.R - for debugging
 )
 
@@ -264,11 +274,11 @@ big_svd <- snp_autoSVD(
 # 6. ESTIMATE PCs FOR THINNED SNP DATA
 pcs <- predict(big_svd)
 colnames(pcs) <- paste0("PC", seq_len(ncol(pcs)))
-row.names(pcs) <- fam[, 'V1']  # add sample names to rows of PC loadings
+row.names(pcs) <- fam[, 'V1']  # add sample names to rows of PC scores
                      
 pcs_file <- sprintf("%s_imputed_maf-filtered_thinned_pcs.txt", name)
 write.table(pcs, pcs_file, sep = "\t")
-cat(sprintf('\nINFO [%s] wrote PC loadings of thinned snp data to : %s\n', Sys.time(), pcs_file))
+cat(sprintf('\nINFO [%s] wrote PC scores of thinned snp data to : %s\n', Sys.time(), pcs_file))
 
 
 # 7. ISOLATE THINNED SNP SET - PLOT AND SAVE ANCESTRY PROPORTIONS
@@ -304,7 +314,7 @@ anc_props <- Q(
     K = thinimp_proj_and_best_k_results$bestK,
     run = thinimp_proj_and_best_k_results$best_run_idx
 )
-row.names(anc_props) <- fam[, 'V1']  # add sample names to rows of PC loadings
+row.names(anc_props) <- fam[, 'V1']  # add sample names to rows of ancestry proportions
 
 props_file <- sprintf("%s_imputed_maf-filtered_thinned_ancestry_proportions.txt", name)
 write.table(anc_props, props_file, sep='\t', row.names=T, col.names=T)

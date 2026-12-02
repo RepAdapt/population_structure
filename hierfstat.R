@@ -11,6 +11,7 @@
 # ----------
 # thinned_snp_file : Path
 #     tab-separated datatable with rows for individuals and columns for SNPs (named SNPs and inds, not indices)
+#     genotypes coded as allele counts (0/1/2); these are converted to hierfstat genotype codes (11/12/22)
 # samp_to_pop_file : Path
 #     tab-separated datatable with two columns (arbitrarily named) 
 #         - first column is sample ID - this must be the same order as rownames of thinned_snp_file
@@ -43,6 +44,11 @@ samp_to_pop_file <- args[2]
 
 ## read in data
 thinned_snps <- read.table(thinned_snp_file)
+
+## convert allele counts (0/1/2) to hierfstat genotype codes (11/12/22) - otherwise hierfstat reads eg 2 as alleles 0 and 2 (a heterozygote)
+stopifnot(all(as.matrix(thinned_snps) %in% c(0:2, NA)))  # assert allele counts
+geno_codes <- c(11, 12, 22)
+thinned_snps[] <- lapply(thinned_snps, function(x) geno_codes[x + 1])
 
 samp_to_pop <- read.table(samp_to_pop_file, header=T)
 stopifnot(is.numeric(samp_to_pop[ ,2]))  # assert numeric pop IDs
