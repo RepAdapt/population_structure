@@ -1,6 +1,6 @@
 """Impute, filter for MAF and MAC, and thin input VCF.
 
-Input VCF assumed to be filtered for missing data.
+Input VCF assumed to be filtered for missing data and minor allele count (PopStruct_01_filter_vcf.py).
 
 Usage
 -----
@@ -30,7 +30,13 @@ is_discrete : 'not_discrete' | Path
 
 Notes
 -----
-the basename of the vcf file (eg basename.vcf) is used as a prefix for output files
+- the basename of the vcf file (eg basename.vcf) is used as a prefix for output files
+- genotypes are written from the vcf to basename.geno (one line per SNP, one character per individual - count of ALT
+    alleles 0/1/2, 9 = missing, as LEA::vcf2geno) with basename_snps.txt (CHROM, POS, ID from the vcf),
+    basename_samples.txt, and basename_contigs.txt (contig lengths from the vcf header)
+- hierfstat is run twice - on thinned SNPs without imputation, and on thinned imputed SNPs
+- after all steps, text files in outdir are gzipped (except slurm .out files and files in outdir/shfiles), so outdir
+    should be specific to this dataset
 """
 from pythonimports import *
 
@@ -54,26 +60,36 @@ def main(vcf, outdir, is_discrete, threads=32):
         if not any([op.commonpath([d, samp_to_pop_dir]) == d for d in [os.environ['HOME'], outdir]]):
             binds += f',{samp_to_pop_dir}'
 
-        hierfstat_text += f'''echo HIERFSTAT
+        for geno_file, description in [
+            (f'{basename}_maf-filtered_thinned_unimputed.geno', 'missing genotypes left missing'),
+            (f'{basename}_imputed_maf-filtered_thinned.geno', 'imputed genotypes')
+        ]:
+            hierfstat_text += f'''echo HIERFSTAT {geno_file}
+
+# thinned snps (snp_autoSVD) - {description}
 #conda activate hierfstat
-#Rscript $HOME/pop_struct/hierfstat.R {basename}_imputed_maf-filtered.txt {is_discrete}
+#Rscript $HOME/pop_struct/hierfstat.R {geno_file} {basename}_samples.txt {is_discrete}
 cd {outdir}
 apptainer exec --cleanenv -B "{binds}" $sif \
     env R_LIBS_USER="" R_LIBS="" \
     conda run -n hierfstat \
-    Rscript $HOME/pop_struct/hierfstat.R {basename}_imputed_maf-filtered.txt {is_discrete}
+    Rscript $HOME/pop_struct/hierfstat.R {geno_file} {basename}_samples.txt {is_discrete}
 
 date
+
+
 '''
 
     text = fr'''#!/bin/bash
 #SBATCH --job-name={job}
-#SBATCH --time=12:00:00
+#SBATCH --time=3-00:00:00
 #SBATCH --mem=50000M
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task={threads}
 #SBATCH -o %x_%j.out
 {sbatch_header}
+
+set -e  # stop at the first failed command
 
 hostname
 date
@@ -86,17 +102,58 @@ unset CONDA_EXE
 unset CONDA_PREFIX
 unset CONDA_PREFIX_1
 
-echo PLINK
-
 cd {outdir}
 
 module load apptainer
 
 sif=$HOME/pop_struct/population-structure.sif
 
+
+echo MAKE_GENO
+
+# sample names, in the order of the vcf
 apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
-    conda run -n lea_bigsnpr \
-    plink --vcf {vcf} --make-bed --out {basename} --keep-allele-order --allow-extra-chr --set-missing-var-ids @:# --double-id
+    conda run -n bcftools \
+    bcftools query -l {vcf} > {basename}_samples.txt
+
+# contig lengths from the vcf header
+apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
+    conda run -n bcftools \
+    bcftools view -h {vcf} \
+    | sed -nE 's/^##contig=<ID=([^,>]+).*[<,]length=([0-9]+).*/\1\t\2/p' > {basename}_contigs.txt
+
+# CHROM, POS, ID of each snp from the vcf - snps without an ID (.) are named CHROM:POS
+apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
+    bash -c '
+    source /opt/conda/etc/profile.d/conda.sh
+    conda activate bcftools
+    
+    bcftools query -f "%CHROM\t%POS\t%ID\n" {vcf}
+' \
+    | awk -F'\t' 'BEGIN {{OFS="\t"; print "CHROM", "POS", "ID"}} {{if ($3 == ".") $3 = $1":"$2; print}}' \
+    > {basename}_snps.txt
+
+# genotypes - one line per snp, one character per individual: count of ALT alleles (0/1/2), 9 = missing (as LEA::vcf2geno)
+apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
+    bash -c '
+    source /opt/conda/etc/profile.d/conda.sh
+    conda activate bcftools
+    
+    bcftools query -f "[%GT ]\n" {vcf}
+' \
+    | sed -E 's#\.[/|]\. #9#g; s#\.[/|][01] #9#g; s#[01][/|]\. #9#g; s#\. #9#g; s#0[/|]0 #0#g; s#0[/|]1 #1#g; s#1[/|]0 #1#g; s#1[/|]1 #2#g' \
+    > {basename}.geno
+
+date
+
+
+echo SNP_SUBSET
+
+# subset of snps spread across the genome - used to choose K and estimate ancestry for imputation
+apptainer exec --cleanenv --env PYTHONPATH=/pythonimports -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
+    conda run --no-capture-output -n pop_struct \
+    python $HOME/pop_struct/select_snp_subset.py {basename} {outdir}
+
 date
 
 
@@ -111,20 +168,26 @@ apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
 date
 
 
-echo LOSTRUCT
+{hierfstat_text}
 
-#conda activate lostruct
-#Rscript $HOME/pop_struct/lostruct.R {basename}_imputed_maf-filtered.txt
+echo GZIPPING
 
-apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
-    env R_LIBS_USER="" R_LIBS="" \
-    conda run -n lostruct \
-    Rscript $HOME/pop_struct/lostruct.R {basename}_imputed_maf-filtered.txt
+cd {outdir}
+
+# tar each snmf project directory (written by LEA::snmf), then remove the directory if tar succeeded
+for snmf_dir in {outdir}/*.snmf; do
+    [ -d "$snmf_dir" ] || continue
+    (tar -czf $snmf_dir.tar.gz -C {outdir} $(basename $snmf_dir) && rm -r $snmf_dir) &
+done
+
+# gzip text files in outdir - skip binary files (eg .bk, .rds, .pdf), slurm .out files, snmf directories, and outdir/shfiles
+find {outdir} -type f ! -name "*.gz" ! -name "*.out" ! -name "*.pdf" ! -name "*.bk" ! -name "*.rds" ! -path "*.snmf/*" ! -path "{outdir}/shfiles/*" -print0 \
+    | xargs -0 -P {threads} -I FILE sh -c 'grep -qI . "$1" && gzip -f "$1" || true' _ FILE
+
+# wait for tar of snmf directories
+wait
 
 date
-
-
-{hierfstat_text}
 
 '''
     shfile = f'{outdir}/shfiles/{job}.sh'

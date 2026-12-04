@@ -2,7 +2,9 @@
 
 This will:
     1) save the proportion of missing data for each individual across sites (basename_sample_missingness.txt), then
-    2) keep only biallelic SNPs and remove SNPs with >10% missing data across individuals
+    2) keep only biallelic SNPs, remove SNPs with >10% missing data across individuals, and remove SNPs with a minor
+       allele count < min_mac (read from LEA_config.R) among called genotypes
+    3) create and submit the job from PopStruct_02_impute_filter_thin.py, then gzip basename_sample_missingness.txt
 
 Usage
 -----
@@ -36,8 +38,22 @@ Notes
 - "bcftools annotate -x INFO/F_MISSING -Ou" is used to avoid an error if the vcf already has the F_MISSING field.
     - this removes the F_MISSING field right before readding it. If the field is missing from input vcf, trying to
       remove it does not trigger an error
+- INFO/AC and INFO/AN are recalculated before filtering on minor allele count ("-c min_mac:minor")
+- only FORMAT/GT is kept in the filtered vcf
 """
 from pythonimports import *
+import re
+
+
+def get_min_mac():
+    """Read min_mac from LEA_config.R."""
+    for line in read('%s/pop_struct/LEA_config.R' % os.environ['HOME']):
+        match = re.match(r'^\s*min_mac\s*(?:=|<-)\s*([0-9]+)', line)
+        if match:
+            return int(match.group(1))
+
+    raise Exception('min_mac was not found in LEA_config.R')
+
 
 def main(vcf, outdir, is_discrete):
     outdir = op.abspath(outdir)  # in case it's a relative path
@@ -45,6 +61,8 @@ def main(vcf, outdir, is_discrete):
     basename = op.basename(vcf).split('.vcf')[0]
 
     job = f'{basename}_filtered'
+
+    min_mac = get_min_mac()
 
     shdir = makedir(f'{outdir}/shfiles')
 
@@ -57,6 +75,8 @@ def main(vcf, outdir, is_discrete):
 #SBATCH --ntasks=1
 #SBATCH -o %x_%j.out
 {sbatch_header}
+
+set -e  # stop at the first failed command
 
 hostname
 date
@@ -86,7 +106,7 @@ date
 
 echo FILTER_SNPS
 
-# keep only SNPs with a min and max number of alleles = 2
+# keep only SNPs with a min and max number of alleles = 2, <= 10% missing data, and minor allele count >= {min_mac}
 apptainer exec --cleanenv -B "$HOME,{outdir}:{outdir}" $sif \
     bash -c '
     source /opt/conda/etc/profile.d/conda.sh
@@ -94,8 +114,8 @@ apptainer exec --cleanenv -B "$HOME,{outdir}:{outdir}" $sif \
     
     bcftools view -m2 -M2 -v snps -Ou {vcf} \
     | bcftools annotate -x INFO/F_MISSING -Ou \
-    | bcftools +fill-tags -Ou -- -t F_MISSING \
-    | bcftools view -i "F_MISSING<=0.10" -Ou \
+    | bcftools +fill-tags -Ou -- -t F_MISSING,AC,AN \
+    | bcftools view -i "F_MISSING<=0.10" -c {min_mac}:minor -Ou \
     | bcftools annotate --no-version -x INFO,^FORMAT/GT -Ov \
     | grep -v "^##bcftools_" > {job}.vcf
 '
@@ -121,6 +141,15 @@ date
 echo SBATCHING
 
 cd $(dirname $jobfile) && sbatch $jobfile
+
+date
+
+
+echo GZIPPING
+
+# the filtered vcf is used by the job above and is gzipped at the end of that job
+cd {outdir}
+gzip -f {basename}_sample_missingness.txt
 
 date
 '''

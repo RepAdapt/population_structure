@@ -16,7 +16,7 @@
 # output_path : Path
 #     Where to save output
 # threads : int
-#     the number of cpus for parallelization of snmf function
+#     the number of cpus for parallelization of snmf and snp_autoSVD
 # 
 # Notes
 # -----
@@ -25,30 +25,43 @@
 #     cat output | grep INFO
 # - admixture figures are available for before and after thinning
 # - this script will explore K up to 12 - if this needs adjustment, the colors in make_ancestry_plot also need to be updated
+# - K is chosen, and ancestry (Q) is estimated for imputation, using snmf on a subset of SNPs spread across the genome
+#     (basename_subset.geno from select_snp_subset.py)
+# - all SNPs are then imputed in batches, as in LEA::impute(method = 'mode'), with Q held fixed:
+#     - genotype frequencies of each ancestral population (G) are estimated for each SNP with the update used by sNMF
+#       (update_F and normalize_F in LEA src/sNMF/als_F.c), after filling missing genotypes at random from the observed
+#       genotype frequencies at the SNP, as sNMF does before fitting (LEA src/bituint/io_geno_bituint.c)
+#     - missing genotypes are set to the most likely genotype given Q and G
+#     - this avoids LEA::vcf2geno, LEA::geno2lfmm, and LEA::impute, which fail (integer overflow, line buffers, memory)
+#       for large numbers of SNPs x samples
+# - files in .geno format have one line per SNP, one character per individual (0/1/2 ALT allele count, 9 = missing),
+#     and each prefix.geno file has a matching prefix_snps.txt file with CHROM, POS, ID for each line
 # 
 # Assumed
 # -------
-# .bim, .bam, .fam files created in output_path from:
-#    `plink --vcf basename.vcf --make-bed --out basename --keep-allele-order --allow-extra-chr`
-#    in this pipeline, the plink command this is run upstream (see PopStruct_02_impute_filter_thin.py)
+# files created in output_path by PopStruct_02_impute_filter_thin.py and select_snp_subset.py:
+#    basename.geno, basename_snps.txt - all SNPs in the vcf
+#    basename_subset.geno, basename_subset_snps.txt - SNP subset for snmf
+#    basename_samples.txt - sample names, in the order of individuals in the .geno files
 # LEA_config.R
-#    this file contains adjustable variables for input to snp_autoSVD (thr_r2, size, min_maf, min_mac)
+#    this file contains adjustable variables for input to snp_autoSVD (thr_r2, size, min_maf, min_mac), and for
+#    imputation (batch_genotypes, seed)
 #    min_maf and min_mac are also used to filter imputed loci before snp_autoSVD
 #
 # After running
 # -------------
-# double check the ce_vs_k.pdf figure for input snps (k used for imputation) and imputed/maf-filtered/thinned snps (k used for ancestry proportions)
+# double check the ce_vs_k.pdf figure for the snp subset (k used for imputation) and imputed/maf-filtered/thinned snps
+#    (k used for ancestry proportions)
 #
 # Outline
 # -------
 # 1. GET INPUT ARGUMENTS, METADATA, AND FUNCTIONS
-# 2. CONVERT VCF TO GENO FILE, THEN TO LFMM
-# 3. RUN SNMF - PLOT ANCESTRY PROPORTIONS
-# 4. IMPUTE, FILTER MAF AND MAC (FULL SNP DATASET)
-# 5. BIGSNPR
-# 6. ESTIMATE PCs FOR THINNED SNP DATA
-# 7. ISOLATE THINNED SNP SET - PLOT AND SAVE ANCESTRY PROPORTIONS
-# 8. ADMIXTURE ANALYSIS ON THINNED SNP DATASET
+# 2. RUN SNMF ON SNP SUBSET - CHOOSE K FOR IMPUTATION, PLOT ANCESTRY PROPORTIONS
+# 3. IMPUTE, FILTER MAF AND MAC (FULL SNP DATASET, IN BATCHES)
+# 4. BIGSNPR
+# 5. ESTIMATE PCs FOR THINNED SNP DATA
+# 6. ISOLATE THINNED SNP SET
+# 7. ADMIXTURE ANALYSIS ON THINNED SNP DATASET - PLOT AND SAVE ANCESTRY PROPORTIONS
 #
 ####################
 
@@ -76,19 +89,21 @@ cat(sprintf('\nINFO [%s] vcf = %s\n', Sys.time(), vcf))
 name <- sub("\\.(vcf|vcf\\.gz)$", "", basename(vcf), perl = TRUE)
 
 ## metadata
-fam <- read.table(sprintf('%s.fam', name))
-bim <- read.table(sprintf("%s.bim", name), stringsAsFactors = FALSE)
+samples <- readLines(sprintf('%s_samples.txt', name))  # sample names, in the order of individuals in .geno files
+n_samples <- length(samples)
+batch_size <- max(1, floor(batch_genotypes / n_samples))  # number of snps per batch - batch_genotypes sourced from LEA_config.R
+cat(sprintf('\nINFO [%s] %s samples, %s snps per batch\n', Sys.time(), n_samples, batch_size))
 
 ## functions
-choose_k <- function(LFMM_file, Kvals=1:12, reps=10, project="new", CPU=1){
+choose_k <- function(geno_file, Kvals=1:12, reps=10, project="new", CPU=1){
     ################################################################################################
     # 
     # Estimate individual ancestry coefficients and ancestral allele frequencies.
     #
     # Parameters
     # ----------
-    # LFMM_file : path
-    #    path to data in .lfmm format
+    # geno_file : path
+    #    path to data in .geno format
     # Kvals : vector
     #    vector of k values to evaluate
     # reps : int
@@ -101,7 +116,7 @@ choose_k <- function(LFMM_file, Kvals=1:12, reps=10, project="new", CPU=1){
     # list 
     #    a list with the following 1) snmfProject class object, bestK (int), best_run_idx (int)
     ################################################################################################
-    proj <- snmf(LFMM_file, K = Kvals, repetitions = reps, entropy = TRUE, project = project, CPU=CPU)
+    proj <- snmf(geno_file, K = Kvals, repetitions = reps, entropy = TRUE, project = project, CPU=CPU)
     
     # choose K
     cat(sprintf('\nINFO [%s] choosing K\n', Sys.time()))
@@ -116,7 +131,7 @@ choose_k <- function(LFMM_file, Kvals=1:12, reps=10, project="new", CPU=1){
 
     # make figure of ce vs k
     colnames(ce_mat) <- Kvals
-    figname <- sprintf('%s_ce_vs_k.pdf', strsplit(LFMM_file, '.lfmm')[[1]])
+    figname <- sprintf('%s_ce_vs_k.pdf', sub("\\.geno$", "", geno_file))
 
     df <- stack(as.data.frame(ce_mat))
     lev <- levels(df$ind)
@@ -182,127 +197,274 @@ make_ancestry_plot <- function(file_basename, proj, K, run){
 }
 
                      
-# 2. CONVERT VCF TO GENO FILE, THEN TO LFMM
-cat(sprintf('\nINFO [%s] converting vcf to lfmm\n', Sys.time()))
-geno_file = sprintf("%s.geno", name)
-lfmm_file = sprintf("%s.lfmm", name)
+read_geno_lines <- function(lines, n_samples){
+    ##########################################################################################
+    # Convert lines of a .geno file to an individuals x SNPs integer matrix (0/1/2, 9 = missing)
+    ##########################################################################################
+    stopifnot(all(nchar(lines) == n_samples))  # assert one genotype for each individual on each line
+    matrix(as.integer(charToRaw(paste(lines, collapse = ''))) - 48L, nrow = n_samples)
+}
 
-vcf2geno(vcf, geno_file)
-geno2lfmm(geno_file, lfmm_file)
+geno_lines <- function(X){
+    ##########################################################################################
+    # Convert an individuals x SNPs matrix of genotypes (0/1/2/9) to lines of a .geno file
+    ##########################################################################################
+    vapply(seq_len(ncol(X)), function(j) rawToChar(as.raw(X[, j] + 48L)), character(1))
+}
 
+pinv <- function(A){
+    # Moore-Penrose pseudoinverse, in case t(Q) %*% Q is singular
+    s <- svd(A)
+    d <- ifelse(s$d > max(s$d) * 1e-10, 1 / s$d, 0)
+    s$v %*% (d * t(s$u))
+}
 
-# 3. RUN SNMF - PLOT ANCESTRY PROPORTIONS
-cat(sprintf('\nINFO [%s] running snmf on unimputed snps\n', Sys.time()))
-proj_and_best_k_results <- choose_k(lfmm_file, project='new', CPU=cpus)
+impute_batch <- function(X, Q, Q_proj){
+    ##########################################################################################
+    #
+    # Impute missing genotypes of a batch of SNPs with ancestry proportions (Q) held fixed.
+    #
+    # Parameters
+    # ----------
+    # X : individuals x SNPs integer matrix of genotypes (0/1/2, 9 = missing)
+    # Q : individuals x K matrix of ancestry proportions
+    # Q_proj : K x individuals matrix - inverse(t(Q) %*% Q) %*% t(Q)
+    #
+    # Returns
+    # -------
+    # X with missing genotypes set to the most likely genotype given Q and G, as LEA::impute(method = 'mode')
+    #
+    # Notes
+    # -----
+    # - G is estimated as in LEA src/sNMF/als_F.c (update_F, normalize_F), after missing genotypes are filled at
+    #     random from the observed genotype frequencies at each SNP, as in LEA src/bituint/io_geno_bituint.c
+    ##########################################################################################
+    missing <- X == 9
+    if (!any(missing)) return(X)
+    n_snps <- ncol(X)
+
+    ## fill missing genotypes at random from the observed genotype frequencies at each snp
+    counts <- rbind(colSums(X == 0), colSums(X == 1), colSums(X == 2))  # 3 x SNPs
+    freqs <- sweep(counts, 2, colSums(counts), '/')
+    snp_of_missing <- col(X)[missing]
+    u <- runif(length(snp_of_missing))
+    X_filled <- X
+    X_filled[missing] <- ifelse(
+        u < freqs[1, snp_of_missing], 0L,
+        ifelse(u < freqs[1, snp_of_missing] + freqs[2, snp_of_missing], 1L, 2L)
+    )
+
+    ## genotype indicators - individuals x (3 * SNPs), three columns (genotypes 0/1/2) per SNP
+    Y <- matrix(0, nrow(X), 3 * n_snps)
+    Y[cbind(as.vector(row(X)), as.vector(3 * (col(X) - 1) + X_filled + 1))] <- 1
+
+    ## genotype frequencies of each ancestral population (G) with Q fixed - sNMF update_F, then normalize_F
+    Ft <- Q_proj %*% Y  # K x (3 * SNPs)
+    Ft[Ft < 0] <- 0
+    i0 <- seq(1, 3 * n_snps, 3)
+    sums <- Ft[, i0, drop = FALSE] + Ft[, i0 + 1, drop = FALSE] + Ft[, i0 + 2, drop = FALSE]  # K x SNPs
+    sums[sums == 0] <- 1  # as normalize_F - leave frequencies at 0 if they sum to 0
+    Ft <- Ft / sums[, rep(seq_len(n_snps), each = 3), drop = FALSE]
+
+    ## most likely genotype of each individual - first maximum, as which.max in LEA::impute
+    P <- Q %*% Ft  # individuals x (3 * SNPs) genotype probabilities
+    p0 <- P[, i0, drop = FALSE]
+    p1 <- P[, i0 + 1, drop = FALSE]
+    p2 <- P[, i0 + 2, drop = FALSE]
+    mode <- ifelse(p0 >= p1 & p0 >= p2, 0L, ifelse(p1 >= p2, 1L, 2L))
+    X[missing] <- mode[missing]
+
+    X
+}
+
+write_geno_subset <- function(in_prefix, idx, out_prefix, batch_size){
+    ##########################################################################################
+    # Write the lines of in_prefix.geno and in_prefix_snps.txt at idx (1-based, sorted) to
+    #    out_prefix.geno and out_prefix_snps.txt
+    ##########################################################################################
+    in_geno <- file(sprintf('%s.geno', in_prefix), 'r')
+    in_snps <- file(sprintf('%s_snps.txt', in_prefix), 'r')
+    out_geno <- file(sprintf('%s.geno', out_prefix), 'w')
+    out_snps <- file(sprintf('%s_snps.txt', out_prefix), 'w')
+    writeLines(readLines(in_snps, n = 1), out_snps)  # header
+
+    offset <- 0
+    repeat {
+        lines <- readLines(in_geno, n = batch_size)
+        if (length(lines) == 0) break
+        snp_lines <- readLines(in_snps, n = length(lines))
+        stopifnot(length(snp_lines) == length(lines))  # assert one line of snp info for each snp
+
+        # indices of idx within this batch
+        lo <- findInterval(offset, idx) + 1
+        hi <- findInterval(offset + length(lines), idx)
+        if (hi >= lo) {
+            sel <- idx[lo:hi] - offset
+            writeLines(lines[sel], out_geno)
+            writeLines(snp_lines[sel], out_snps)
+        }
+        offset <- offset + length(lines)
+    }
+    for (con in list(in_geno, in_snps, out_geno, out_snps)) close(con)
+    cat(sprintf('\nINFO [%s] wrote %s snps to: %s.geno\n', Sys.time(), length(idx), out_prefix))
+}
+
+# 2. RUN SNMF ON SNP SUBSET - CHOOSE K FOR IMPUTATION, PLOT ANCESTRY PROPORTIONS
+geno_prefix <- name  # basename.geno, basename_snps.txt - all snps
+subset_geno_file <- sprintf("%s_subset.geno", name)  # from select_snp_subset.py
+
+cat(sprintf('\nINFO [%s] running snmf on unimputed snp subset\n', Sys.time()))
+proj_and_best_k_results <- choose_k(subset_geno_file, project='new', CPU=cpus)
 make_ancestry_plot(
-    file_basename = sprintf('%s_ancestry_unimputed', name),
+    file_basename = sprintf('%s_subset_ancestry_unimputed', name),
     proj = proj_and_best_k_results$proj,
     K = proj_and_best_k_results$bestK,
     run = proj_and_best_k_results$best_run_idx
 )
 
 
-# 4. IMPUTE, FILTER MAF AND MAC (FULL SNP DATASET)
-cat(sprintf('\nINFO [%s] imputing snps\n', Sys.time()))
-x <- impute(  # returns NULL
-    object = proj_and_best_k_results$proj,
+# 3. IMPUTE, FILTER MAF AND MAC (FULL SNP DATASET, IN BATCHES)
+cat(sprintf('\nINFO [%s] imputing snps in batches\n', Sys.time()))
+Q_mat <- Q(
+    proj_and_best_k_results$proj,
     K = proj_and_best_k_results$bestK,
-    run = proj_and_best_k_results$best_run_idx,
-    input.file = lfmm_file
+    run = proj_and_best_k_results$best_run_idx
 )
+stopifnot(nrow(Q_mat) == n_samples)
+QtQ <- crossprod(Q_mat)
+Q_proj <- tryCatch(solve(QtQ), error = function(e) pinv(QtQ)) %*% t(Q_mat)
+set.seed(seed)  # sourced from LEA_config.R
 
-## rename output
-imputed_file = sprintf("%s_imputed.lfmm", name)
-cat(sprintf('\nINFO [%s] renaming imputed output file: %s\n', Sys.time(), imputed_file))
-file.rename(
-    sprintf("%s.lfmm_imputed.lfmm", name),
-    imputed_file
-)
+filtered_prefix <- sprintf("%s_imputed_maf-filtered", name)
+geno_con <- file(sprintf('%s.geno', geno_prefix), 'r')
+snps_con <- file(sprintf('%s_snps.txt', geno_prefix), 'r')
+filt_geno_con <- file(sprintf('%s.geno', filtered_prefix), 'w')
+filt_snps_con <- file(sprintf('%s_snps.txt', filtered_prefix), 'w')
+writeLines(readLines(snps_con, n = 1), filt_snps_con)  # header
 
-## filter for MAF and MAC and save
-X <- read.lfmm(imputed_file)
-row.names(X) <- fam[, 'V1']    # add sample names to rows of X
-colnames(X) <- bim[, 'V2']     # add locus names to cols of X
-stopifnot(sum(is.na(X)) == 0)  # check nothing is NA
-stopifnot(all(X %in% 0:2))     # check good genotypes
+n_total <- 0
+n_missing <- 0
+kept_list <- list()
+repeat {
+    lines <- readLines(geno_con, n = batch_size)
+    if (length(lines) == 0) break
+    snp_lines <- readLines(snps_con, n = length(lines))
+    stopifnot(length(snp_lines) == length(lines))  # assert one line of snp info for each snp
 
-af <- colMeans(X, na.rm = TRUE) / 2
-ac <- colSums(X)  # count of the allele coded as 1 in .lfmm
-mac <- pmin(ac, 2 * nrow(X) - ac)  # minor allele count - imputation fills missing calls only, so this is >= the observed MAC
-keep_loci <- af >= min_maf & af <= (1 - min_maf) & mac >= min_mac  # min_maf and min_mac sourced from LEA_config.R
-cat(sprintf('\nINFO [%s] kept %s of %s loci with MAF >= %s and MAC >= %s\n', Sys.time(), sum(keep_loci), length(keep_loci), min_maf, min_mac))
-X_filtered <- X[, keep_loci]
-rm(X)  # avoid accidental re-use
-filtered_file <- sprintf("%s_imputed_maf-filtered.txt", name)
-write.table(X_filtered, filtered_file, sep='\t', row.names=TRUE, col.names=TRUE)
-cat(sprintf('\nINFO [%s] wrote full snp data file to: %s\n', Sys.time(), filtered_file))
+    X <- read_geno_lines(lines, n_samples)
+    n_missing <- n_missing + sum(X == 9)
+    X <- impute_batch(X, Q_mat, Q_proj)
+    stopifnot(all(X %in% 0:2))  # check good genotypes
 
-## save chromosome and position of filtered loci (same order as columns of filtered_file) - used by lostruct.R
-filtered_bim <- bim[keep_loci, ]  # same row order as columns of X_filtered
-snp_info <- data.frame(CHROM=filtered_bim[[1]], POS=filtered_bim[[4]], ID=filtered_bim[[2]])
-snp_info_file <- sprintf("%s_imputed_maf-filtered_snp_info.txt", name)
-write.table(snp_info, snp_info_file, sep='\t', row.names=FALSE, col.names=TRUE, quote=FALSE)
-cat(sprintf('\nINFO [%s] wrote chromosome and position of filtered loci to: %s\n', Sys.time(), snp_info_file))
+    ## filter for MAF and MAC
+    ac <- colSums(X)  # count of the ALT allele
+    af <- ac / (2 * n_samples)
+    mac <- pmin(ac, 2 * n_samples - ac)  # minor allele count - imputation fills missing calls only, so this is >= the observed MAC
+    keep <- af >= min_maf & af <= (1 - min_maf) & mac >= min_mac  # min_maf and min_mac sourced from LEA_config.R
+    if (any(keep)) {
+        writeLines(geno_lines(X[, keep, drop = FALSE]), filt_geno_con)
+        writeLines(snp_lines[keep], filt_snps_con)
+    }
+    kept_list[[length(kept_list) + 1]] <- n_total + which(keep)  # indices of kept snps in basename.geno
+    n_total <- n_total + length(lines)
+    cat(sprintf('INFO [%s] imputed %s snps\n', Sys.time(), n_total))
+}
+stopifnot(length(readLines(snps_con, n = 1)) == 0)  # assert no extra lines of snp info
+for (con in list(geno_con, snps_con, filt_geno_con, filt_snps_con)) close(con)
+
+kept_idx <- unlist(kept_list)
+n_kept <- length(kept_idx)
+cat(sprintf('\nINFO [%s] imputed %s of %s genotypes (%s snps)\n', Sys.time(), n_missing, n_total * n_samples, n_total))
+cat(sprintf('\nINFO [%s] kept %s of %s loci with MAF >= %s and MAC >= %s\n', Sys.time(), n_kept, n_total, min_maf, min_mac))
+cat(sprintf('\nINFO [%s] wrote full snp data file to: %s.geno\n', Sys.time(), filtered_prefix))
 
 
-# 5. BIGSNPR
+# 4. BIGSNPR
 cat(sprintf('\nINFO [%s] starting bigsnpr\n', Sys.time()))
 
-## create big snp class object
-bk <- sprintf("%s_imputed_maf-filtered", name)
+## chromosome and position of filtered snps - from the vcf
+filtered_snps <- data.table::fread(
+    sprintf('%s_snps.txt', filtered_prefix),
+    select = c('CHROM', 'POS'),
+    colClasses = c(CHROM = 'character', POS = 'numeric'),
+    data.table = FALSE
+)
+stopifnot(nrow(filtered_snps) == n_kept)
+
+## create big snp class object from the filtered snps, in batches
+bk <- filtered_prefix
 if (file.exists(sprintf('%s.bk', bk))){
     # avoid error about an existing backing file
     null <- file.remove(sprintf('%s.bk', bk))
 }
-G <- bigstatsr::FBM.code256(nrow(X_filtered), ncol(X_filtered), backingfile = bk, code = CODE_IMPUTE_PRED)
-G[] <- X_filtered
+G <- bigstatsr::FBM.code256(n_samples, n_kept, backingfile = bk, code = CODE_IMPUTE_PRED)
+con <- file(sprintf('%s.geno', filtered_prefix), 'r')
+n_read <- 0
+repeat {
+    lines <- readLines(con, n = batch_size)
+    if (length(lines) == 0) break
+    G[, n_read + seq_along(lines)] <- read_geno_lines(lines, n_samples)
+    n_read <- n_read + length(lines)
+}
+close(con)
+stopifnot(n_read == n_kept)
 
 ## run snp_autoSVD on imputed data
 cat(sprintf('\nINFO [%s] running snp_autoSVD on full snp data\n', Sys.time()))
-big_svd <- snp_autoSVD(
-    G,
-    infos.chr=filtered_bim[[1]],
-    infos.pos=filtered_bim[[4]],
-    thr.r2=thr_r2,        # sourced from LEA_config.R
-    size=size,            # sourced from LEA_config.R
-    min.maf=min_maf,      # sourced from LEA_config.R - redundant with MAF/MAC filtering of imputed loci
-    min.mac=min_mac,      # sourced from LEA_config.R - redundant with MAF/MAC filtering of imputed loci (default here is 10)
-    #roll.size=10,  # sourced from LEA_config.R - for debugging
+run_autosvd <- function(roll_size){
+    snp_autoSVD(
+        G,
+        infos.chr=filtered_snps$CHROM,
+        infos.pos=filtered_snps$POS,
+        thr.r2=thr_r2,        # sourced from LEA_config.R
+        size=size,            # sourced from LEA_config.R
+        min.maf=min_maf,      # sourced from LEA_config.R - redundant with MAF/MAC filtering of imputed loci
+        min.mac=min_mac,      # sourced from LEA_config.R - redundant with MAF/MAC filtering of imputed loci (default here is 10)
+        roll.size=roll_size,
+        ncores=cpus
+    )
+}
+big_svd <- tryCatch(
+    run_autosvd(50),  # snp_autoSVD default
+    error = function(e){
+        # eg chromosomes/contigs with too few snps for the rolling window used to detect long-range LD regions
+        cat(sprintf('\nINFO [%s] snp_autoSVD failed (%s) - rerunning with roll.size = 0 (no smoothing when detecting long-range LD regions)\n',
+                    Sys.time(), conditionMessage(e)))
+        run_autosvd(0)
+    }
 )
 
 
-# 6. ESTIMATE PCs FOR THINNED SNP DATA
+# 5. ESTIMATE PCs FOR THINNED SNP DATA
 pcs <- predict(big_svd)
 colnames(pcs) <- paste0("PC", seq_len(ncol(pcs)))
-row.names(pcs) <- fam[, 'V1']  # add sample names to rows of PC scores
+row.names(pcs) <- samples  # add sample names to rows of PC scores
                      
 pcs_file <- sprintf("%s_imputed_maf-filtered_thinned_pcs.txt", name)
 write.table(pcs, pcs_file, sep = "\t")
 cat(sprintf('\nINFO [%s] wrote PC scores of thinned snp data to : %s\n', Sys.time(), pcs_file))
 
 
-# 7. ISOLATE THINNED SNP SET - PLOT AND SAVE ANCESTRY PROPORTIONS
-thinned_indices = attr(big_svd, 'subset')
-thinned_snps = X_filtered[, thinned_indices]
-                     
-thinned_file = sprintf("%s_imputed_maf-filtered_thinned.txt", name)
-write.table(thinned_snps, thinned_file, sep='\t', row.names=TRUE, col.names=TRUE)
-                    
-thinned_lfmm = sprintf("%s_imputed_maf-filtered_thinned.lfmm", name)
-write.lfmm(thinned_snps, thinned_lfmm)
-cat(sprintf('\nINFO [%s] wrote thinned snp data to : %s\n', Sys.time(), thinned_file))
+# 6. ISOLATE THINNED SNP SET
+thinned_indices <- sort(attr(big_svd, 'subset'))  # indices of thinned snps among filtered snps
+cat(sprintf('\nINFO [%s] %s thinned snps\n', Sys.time(), length(thinned_indices)))
+
+## thinned imputed snps - used for snmf below
+thinned_prefix <- sprintf("%s_imputed_maf-filtered_thinned", name)
+write_geno_subset(filtered_prefix, thinned_indices, thinned_prefix, batch_size)
+
+## thinned unimputed snps - used by hierfstat.R
+write_geno_subset(geno_prefix, kept_idx[thinned_indices], sprintf("%s_maf-filtered_thinned_unimputed", name), batch_size)
 
 
-# 8. ADMIXTURE ANALYSIS ON THIN SNP DATASET - PLOT AND SAVE ANCESTRY PROPORTIONS
+# 7. ADMIXTURE ANALYSIS ON THIN SNP DATASET - PLOT AND SAVE ANCESTRY PROPORTIONS
 cat(sprintf('\nINFO [%s] running smnf on thinned imputed snps\n', Sys.time()))
 
-thinimp_proj_and_best_k_results <- choose_k(thinned_lfmm, project='new', CPU=cpus)
+thinimp_proj_and_best_k_results <- choose_k(sprintf('%s.geno', thinned_prefix), project='new', CPU=cpus)
 
 ## plot ancestry proportions
-# ancestry_pdf <- sprintf("%s_imputed_maf-filtered_thinned_ancestry.pdf", name)
-                 
 make_ancestry_plot(
-    file_basename = sprintf("%s_imputed_maf-filtered_thinned_ancestry", name),
+    file_basename = sprintf("%s_ancestry", thinned_prefix),
     proj = thinimp_proj_and_best_k_results$proj,
     K = thinimp_proj_and_best_k_results$bestK,
     run = thinimp_proj_and_best_k_results$best_run_idx
@@ -314,7 +476,7 @@ anc_props <- Q(
     K = thinimp_proj_and_best_k_results$bestK,
     run = thinimp_proj_and_best_k_results$best_run_idx
 )
-row.names(anc_props) <- fam[, 'V1']  # add sample names to rows of ancestry proportions
+row.names(anc_props) <- samples  # add sample names to rows of ancestry proportions
 
 props_file <- sprintf("%s_imputed_maf-filtered_thinned_ancestry_proportions.txt", name)
 write.table(anc_props, props_file, sep='\t', row.names=T, col.names=T)
