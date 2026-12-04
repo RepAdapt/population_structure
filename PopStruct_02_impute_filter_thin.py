@@ -1,6 +1,6 @@
 """Impute, filter for MAF and MAC, and thin input VCF.
 
-Input VCF assumed to be filtered for missing data and minor allele count (PopStruct_01_filter_vcf.py).
+Input VCF assumed to be filtered for missing data.
 
 Usage
 -----
@@ -30,13 +30,7 @@ is_discrete : 'not_discrete' | Path
 
 Notes
 -----
-- the basename of the vcf file (eg basename.vcf) is used as a prefix for output files
-- genotypes are written from the vcf to basename.geno (one line per SNP, one character per individual - count of ALT
-    alleles 0/1/2, 9 = missing, as LEA::vcf2geno) with basename_snps.txt (CHROM, POS, ID from the vcf),
-    basename_samples.txt, and basename_contigs.txt (contig lengths from the vcf header)
-- hierfstat is run twice - on thinned SNPs without imputation, and on thinned imputed SNPs
-- after all steps, text files in outdir are gzipped (except slurm .out files and files in outdir/shfiles), so outdir
-    should be specific to this dataset
+the basename of the vcf file (eg basename.vcf) is used as a prefix for output files
 """
 from pythonimports import *
 
@@ -60,20 +54,17 @@ def main(vcf, outdir, is_discrete, threads=32):
         if not any([op.commonpath([d, samp_to_pop_dir]) == d for d in [os.environ['HOME'], outdir]]):
             binds += f',{samp_to_pop_dir}'
 
-        for geno_file, description in [
-            (f'{basename}_maf-filtered_thinned_unimputed.geno', 'missing genotypes left missing'),
-            (f'{basename}_imputed_maf-filtered_thinned.geno', 'imputed genotypes')
-        ]:
-            hierfstat_text += f'''echo HIERFSTAT {geno_file}
+        # thinned snps (snp_autoSVD) with and without imputation
+        for thinned_file in [f'{basename}_imputed_maf-filtered_thinned.txt', f'{basename}_maf-filtered_thinned_unimputed.txt']:
+            hierfstat_text += f'''echo HIERFSTAT {thinned_file}
 
-# thinned snps (snp_autoSVD) - {description}
 #conda activate hierfstat
-#Rscript $HOME/pop_struct/hierfstat.R {geno_file} {basename}_samples.txt {is_discrete}
+#Rscript $HOME/pop_struct/hierfstat.R {thinned_file} {is_discrete}
 cd {outdir}
 apptainer exec --cleanenv -B "{binds}" $sif \
     env R_LIBS_USER="" R_LIBS="" \
     conda run -n hierfstat \
-    Rscript $HOME/pop_struct/hierfstat.R {geno_file} {basename}_samples.txt {is_discrete}
+    Rscript $HOME/pop_struct/hierfstat.R {thinned_file} {is_discrete}
 
 date
 
@@ -82,8 +73,8 @@ date
 
     text = fr'''#!/bin/bash
 #SBATCH --job-name={job}
-#SBATCH --time=3-00:00:00
-#SBATCH --mem=50000M
+#SBATCH --time=7-00:00:00
+#SBATCH --mem=100000M
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task={threads}
 #SBATCH -o %x_%j.out
@@ -109,54 +100,6 @@ module load apptainer
 sif=$HOME/pop_struct/population-structure.sif
 
 
-echo MAKE_GENO
-
-# sample names, in the order of the vcf
-apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
-    conda run -n bcftools \
-    bcftools query -l {vcf} > {basename}_samples.txt
-
-# contig lengths from the vcf header
-apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
-    conda run -n bcftools \
-    bcftools view -h {vcf} \
-    | sed -nE 's/^##contig=<ID=([^,>]+).*[<,]length=([0-9]+).*/\1\t\2/p' > {basename}_contigs.txt
-
-# CHROM, POS, ID of each snp from the vcf - snps without an ID (.) are named CHROM:POS
-apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
-    bash -c '
-    source /opt/conda/etc/profile.d/conda.sh
-    conda activate bcftools
-    
-    bcftools query -f "%CHROM\t%POS\t%ID\n" {vcf}
-' \
-    | awk -F'\t' 'BEGIN {{OFS="\t"; print "CHROM", "POS", "ID"}} {{if ($3 == ".") $3 = $1":"$2; print}}' \
-    > {basename}_snps.txt
-
-# genotypes - one line per snp, one character per individual: count of ALT alleles (0/1/2), 9 = missing (as LEA::vcf2geno)
-apptainer exec --cleanenv -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
-    bash -c '
-    source /opt/conda/etc/profile.d/conda.sh
-    conda activate bcftools
-    
-    bcftools query -f "[%GT ]\n" {vcf}
-' \
-    | sed -E 's#\.[/|]\. #9#g; s#\.[/|][01] #9#g; s#[01][/|]\. #9#g; s#\. #9#g; s#0[/|]0 #0#g; s#0[/|]1 #1#g; s#1[/|]0 #1#g; s#1[/|]1 #2#g' \
-    > {basename}.geno
-
-date
-
-
-echo SNP_SUBSET
-
-# subset of snps spread across the genome - used to choose K and estimate ancestry for imputation
-apptainer exec --cleanenv --env PYTHONPATH=/pythonimports -B "$HOME/pop_struct,{outdir}:{outdir}" $sif \
-    conda run --no-capture-output -n pop_struct \
-    python $HOME/pop_struct/select_snp_subset.py {basename} {outdir}
-
-date
-
-
 echo IMPUTE
 
 #Rscript $HOME/pop_struct/LEA_smnf_impute.R {vcf} {outdir} {threads}
@@ -169,7 +112,6 @@ date
 
 
 {hierfstat_text}
-
 echo GZIPPING
 
 cd {outdir}
